@@ -185,10 +185,10 @@ metadata:
   name: dagster-config
   namespace: theplayground-npd
 data:
-  # Dummy repo to allow webserver startup
+  # Load repository from the git-synced volume
   workspace.yaml: |
     load_from:
-      - python_file: repo.py
+      - python_file: /opt/dagster/code/repo/repo.py
 
   # Dagster Instance Config
   dagster.yaml: |
@@ -230,6 +230,23 @@ spec:
       labels:
         app: dagster
     spec:
+      initContainers:
+        - name: git-sync-init
+          image: registry.k8s.io/git-sync/git-sync:v4.2.3
+          env:
+            - name: GIT_SYNC_REPO
+              value: "https://github.com/your-repo/dagster-code.git" # REPLACE WITH YOUR REPO
+            - name: GIT_SYNC_BRANCH
+              value: "main"
+            - name: GIT_SYNC_ROOT
+              value: "/opt/dagster/code"
+            - name: GIT_SYNC_DEST
+              value: "repo"
+            - name: GIT_SYNC_ONE_TIME
+              value: "true"
+          volumeMounts:
+            - name: code-volume
+              mountPath: /opt/dagster/code
       containers:
         - name: dagster
           image: dagster/dagster-celery-k8s:1.12.14
@@ -245,7 +262,7 @@ spec:
             - name: DAGSTER_HOME
               value: "/opt/dagster/dagster_home"
             - name: PYTHONPATH
-              value: "/opt/dagster/dagster_home"
+              value: "/opt/dagster/dagster_home:/opt/dagster/code/repo"
           resources:
             requests:
               cpu: "500m"
@@ -260,33 +277,34 @@ spec:
             - name: dagster-config
               mountPath: /opt/dagster/dagster_home/workspace.yaml
               subPath: workspace.yaml
-            - name: dummy-repo
-              mountPath: /opt/dagster/dagster_home/repo.py
-              subPath: repo.py
+            - name: code-volume
+              mountPath: /opt/dagster/code
+              readOnly: true
+        - name: git-sync
+          image: registry.k8s.io/git-sync/git-sync:v4.2.3
+          env:
+            - name: GIT_SYNC_REPO
+              value: "https://github.com/your-repo/dagster-code.git" # REPLACE WITH YOUR REPO
+            - name: GIT_SYNC_BRANCH
+              value: "main"
+            - name: GIT_SYNC_ROOT
+              value: "/opt/dagster/code"
+            - name: GIT_SYNC_DEST
+              value: "repo"
+            - name: GIT_SYNC_WAIT
+              value: "60"
+          volumeMounts:
+            - name: code-volume
+              mountPath: /opt/dagster/code
       volumes:
         - name: dagster-config
           configMap:
             name: dagster-config
-        - name: dummy-repo
-          configMap:
-            name: dagster-repo-dummy
+        - name: code-volume
+          emptyDir: {}
 
 ---
-# 7. Dummy Repo ConfigMap
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: dagster-repo-dummy
-  namespace: theplayground-npd
-data:
-  repo.py: |
-    from dagster import repository
-    @repository
-    def my_repo():
-        return []
-
----
-# 8. Dagster Service
+# 7. Dagster Service
 apiVersion: v1
 kind: Service
 metadata:
