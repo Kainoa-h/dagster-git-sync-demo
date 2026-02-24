@@ -328,7 +328,7 @@ spec:
         - name: dagster-user-code
           image: dagster/dagster-celery-k8s:1.12.14
           imagePullPolicy: IfNotPresent
-          command: ["dagster", "api", "grpc"]
+          command: ["dagster", "code-server", "start"]
           args:
             - "-h"
             - "0.0.0.0"
