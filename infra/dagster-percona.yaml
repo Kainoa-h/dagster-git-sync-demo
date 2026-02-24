@@ -206,6 +206,13 @@ data:
       module: dagster.core.launcher
       class: DefaultRunLauncher
 
+  workspace.yaml: |
+    load_from:
+      - grpc_server:
+          host: dagster-user-code-svc
+          port: 4000
+          location_name: "dagster-workflows"
+
 ---
 # 6. Dagster Deployment
 apiVersion: apps/v1
@@ -243,6 +250,8 @@ spec:
               value: "dagster-user-code-svc"
             - name: DAGSTER_DAEMON_GRPC_HOST
               value: "dagster-user-code-svc"
+            - name: PYTHONPATH
+              value: "/opt/dagster/dagster_home"
           resources:
             requests:
               cpu: "500m"
@@ -254,6 +263,9 @@ spec:
             - name: dagster-config
               mountPath: /opt/dagster/dagster_home/dagster.yaml
               subPath: dagster.yaml
+            - name: dagster-config
+              mountPath: /opt/dagster/dagster_home/workspace.yaml
+              subPath: workspace.yaml
       volumes:
         - name: dagster-config
           configMap:
