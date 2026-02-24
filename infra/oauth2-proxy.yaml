@@ -1,0 +1,99 @@
+---
+# 1. OAuth2-Proxy Credentials Secret
+apiVersion: v1
+kind: Secret
+metadata:
+  name: oauth2-proxy-secret
+  namespace: theplayground-npd
+type: Opaque
+stringData:
+  # oauth2-proxy requires a cookie secret for signing sessions (generate with: python -c 'import os,base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')
+  cookie-secret: "WDFPZkVkTWhLZlJNb0QwejI3Y1JXYndDcUg0TXdZNWg="
+  auth-users: "dagster:$2y$05$oICWyCUig4bchizDcEuklu4cxBGgnfH9OcmcNgrsP6EVwW6udPNe6"
+
+---
+# 2. OAuth2-Proxy Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oauth2-proxy
+  namespace: theplayground-npd
+  labels:
+    app: oauth2-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oauth2-proxy
+  template:
+    metadata:
+      labels:
+        app: oauth2-proxy
+    spec:
+      containers:
+        - name: oauth2-proxy
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.14.2-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4180
+              name: http
+          env:
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: oauth2-proxy-secret
+                  key: cookie-secret
+            # Even though we're using htpasswd only, oauth2-proxy needs dummy client values
+            - name: OAUTH2_PROXY_CLIENT_ID
+              value: "dummy"
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              value: "dummy"
+          args:
+            - --http-address=0.0.0.0:4180
+            - --upstream=file:///dev/null
+            - --proxy-prefix=/playground/internal/oauth2
+            - --htpasswd-file=/etc/oauth2-proxy/auth-users
+            - --display-htpasswd-form=true
+            - --cookie-name=_oauth2_proxy
+            - --cookie-domain=localhost
+            - --cookie-path=/playground/internal/
+            - --cookie-secure=false
+            - --cookie-samesite=lax
+            - --email-domain=*
+            # When proxying via auth_request, Nginx handles redirects.
+            - --set-authorization-header=true
+            - --pass-user-headers=true
+          volumeMounts:
+            - name: auth-users-volume
+              mountPath: /etc/oauth2-proxy
+              readOnly: true
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+      volumes:
+        - name: auth-users-volume
+          secret:
+            secretName: oauth2-proxy-secret
+            items:
+              - key: auth-users
+                path: auth-users
+
+---
+# 3. OAuth2-Proxy Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: oauth2-proxy-svc
+  namespace: theplayground-npd
+spec:
+  type: ClusterIP
+  ports:
+    - port: 4180
+      targetPort: 4180
+      name: http
+  selector:
+    app: oauth2-proxy

@@ -1,0 +1,301 @@
+---
+# 1. Postgres Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dagster-percona-config
+  namespace: theplayground-npd
+  labels:
+    app: dagster-percona
+data:
+  postgresql.conf: |
+    listen_addresses = '*'
+    port = 5432
+
+    # --- TDE Configuration ---
+    shared_preload_libraries = 'pg_stat_monitor, pg_tde'
+
+    # CRITICAL: Force all new tables to use TDE encryption by default.
+    # Note: If you create a new DB later, you MUST run 'CREATE EXTENSION pg_tde;'
+    # inside it before creating tables, or table creation will fail.
+    default_table_access_method = 'tde_heap'
+
+
+    # Logging
+    logging_collector = on
+    log_directory = 'log'
+
+  # Initialization script (Runs on first startup)
+  init-user-db.sh: |
+    #!/bin/bash
+    set -e
+    # Create the user and database for Dagster
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+        CREATE USER dagster_user WITH PASSWORD 'secure_password_123';
+        CREATE DATABASE dagster_db;
+        GRANT ALL PRIVILEGES ON DATABASE dagster_db TO dagster_user;
+        \c dagster_db
+        GRANT ALL ON SCHEMA public TO dagster_user;
+    EOSQL
+
+---
+# 2. Percona Postgres StatefulSet (TDE Enabled)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dagster-percona
+  namespace: theplayground-npd
+  labels:
+    app: dagster-percona
+spec:
+  serviceName: dagster-percona-svc
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dagster-percona
+  template:
+    metadata:
+      labels:
+        app: dagster-percona
+    spec:
+      containers:
+        - name: postgres
+          image: percona/percona-distribution-postgresql:17.7
+          env:
+            - name: POSTGRES_PASSWORD
+              value: "superuser_secret"
+          ports:
+            - containerPort: 5432
+              name: postgres
+          volumeMounts:
+            - name: pg-data
+              mountPath: /var/lib/postgresql/data
+            - name: pg-config
+              mountPath: /etc/postgresql/postgresql.conf
+              subPath: postgresql.conf
+            - name: pg-init
+              mountPath: /docker-entrypoint-initdb.d/init-user-db.sh
+              subPath: init-user-db.sh
+          args:
+            [
+              "postgres",
+              "-c",
+              "config_file=/etc/postgresql/postgresql.conf",
+              "-c",
+              "shared_preload_libraries=pg_stat_monitor,pg_tde",
+            ]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+      volumes:
+        - name: pg-config
+          configMap:
+            name: dagster-percona-config
+        - name: pg-init
+          configMap:
+            name: dagster-percona-config
+            defaultMode: 0755
+  volumeClaimTemplates:
+    - metadata:
+        name: pg-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 1Gi
+
+---
+# 3. Postgres Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: dagster-percona-svc
+  namespace: theplayground-npd
+spec:
+  ports:
+    - port: 5432
+      targetPort: 5432
+  selector:
+    app: dagster-percona
+  clusterIP: None # Headless service for StatefulSet identity
+
+---
+# 4. Job to Initialize TDE Extension & Keys
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dagster-percona-tde-init
+  namespace: theplayground-npd
+spec:
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: tde-init
+          image: percona/percona-distribution-postgresql:17.7
+          env:
+            - name: PGPASSWORD
+              value: "superuser_secret"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          command:
+            - /bin/bash
+            - -c
+            - |
+              echo "Waiting for Postgres to be ready..."
+              until pg_isready -h dagster-percona-svc -U postgres; do sleep 5; done;
+
+              echo "Initializing TDE on 'dagster_db'..."
+              psql -h dagster-percona-svc -U postgres -d dagster_db <<EOF
+              -- 1. Create Extension (Required before creating ANY tables in this DB)
+              CREATE EXTENSION IF NOT EXISTS pg_tde;
+
+              -- 2. Add Key Provider
+              SELECT pg_tde_add_database_key_provider_file('file-provider', '/tmp/pg_tde_keyring.per');
+
+              -- 3. Create Key
+              SELECT pg_tde_create_key_using_database_key_provider('dagster-key', 'file-provider');
+
+              SELECT pg_tde_set_key_using_database_key_provider('dagster-key', 'file-provider');
+
+              ALTER SYSTEM SET default_table_access_method = 'tde_heap';
+
+              -- 4. Verification Table (Will implicitly use USING tde_heap due to default config)
+              CREATE TABLE IF NOT EXISTS tde_verification (id SERIAL PRIMARY KEY, status TEXT);
+              INSERT INTO tde_verification (status) VALUES ('Encrypted by default!');
+              EOF
+              echo "TDE Initialization Complete."
+
+---
+# 5. Dagster Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dagster-config
+  namespace: theplayground-npd
+data:
+  # Dummy repo to allow webserver startup
+  workspace.yaml: |
+    load_from:
+      - python_file: repo.py
+
+  # Dagster Instance Config
+  dagster.yaml: |
+    storage:
+      postgres:
+        postgres_db:
+          username: dagster_user
+          password: secure_password_123
+          hostname: dagster-percona-svc
+          db_name: dagster_db
+          port: 5432
+
+
+    run_coordinator:
+      module: dagster.core.run_coordinator
+      class: QueuedRunCoordinator
+
+
+    run_launcher:
+      module: dagster.core.launcher
+      class: DefaultRunLauncher
+
+---
+# 6. Dagster Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dagster
+  namespace: theplayground-npd
+  labels:
+    app: dagster
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dagster
+  template:
+    metadata:
+      labels:
+        app: dagster
+    spec:
+      containers:
+        - name: dagster
+          image: dagster/dagster-celery-k8s:1.12.14
+          imagePullPolicy: IfNotPresent
+          workingDir: /opt/dagster/dagster_home
+          command: ["/bin/sh", "-c"]
+          # Webserver + Daemon
+          args:
+            - "dagster-webserver -h 0.0.0.0 -p 3000 --path-prefix '/playground/internal/dagster' & dagster-daemon run"
+          ports:
+            - containerPort: 3000
+          env:
+            - name: DAGSTER_HOME
+              value: "/opt/dagster/dagster_home"
+            - name: PYTHONPATH
+              value: "/opt/dagster/dagster_home"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: dagster-config
+              mountPath: /opt/dagster/dagster_home/dagster.yaml
+              subPath: dagster.yaml
+            - name: dagster-config
+              mountPath: /opt/dagster/dagster_home/workspace.yaml
+              subPath: workspace.yaml
+            - name: dummy-repo
+              mountPath: /opt/dagster/dagster_home/repo.py
+              subPath: repo.py
+      volumes:
+        - name: dagster-config
+          configMap:
+            name: dagster-config
+        - name: dummy-repo
+          configMap:
+            name: dagster-repo-dummy
+
+---
+# 7. Dummy Repo ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dagster-repo-dummy
+  namespace: theplayground-npd
+data:
+  repo.py: |
+    from dagster import repository
+    @repository
+    def my_repo():
+        return []
+
+---
+# 8. Dagster Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: dagster-svc
+  namespace: theplayground-npd
+spec:
+  type: ClusterIP
+  ports:
+    - port: 3000
+      targetPort: 3000
+  selector:
+    app: dagster
