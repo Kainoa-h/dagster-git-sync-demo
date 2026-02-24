@@ -185,11 +185,6 @@ metadata:
   name: dagster-config
   namespace: theplayground-npd
 data:
-  # Load repository from the git-synced volume
-  workspace.yaml: |
-    load_from:
-      - python_file: /opt/dagster/code/repo/repo.py
-
   # Dagster Instance Config
   dagster.yaml: |
     storage:
@@ -230,23 +225,6 @@ spec:
       labels:
         app: dagster
     spec:
-      initContainers:
-        - name: git-sync-init
-          image: registry.k8s.io/git-sync/git-sync:v4.2.3
-          env:
-            - name: GIT_SYNC_REPO
-              value: "https://github.com/your-repo/dagster-code.git" # REPLACE WITH YOUR REPO
-            - name: GIT_SYNC_BRANCH
-              value: "main"
-            - name: GIT_SYNC_ROOT
-              value: "/opt/dagster/code"
-            - name: GIT_SYNC_DEST
-              value: "repo"
-            - name: GIT_SYNC_ONE_TIME
-              value: "true"
-          volumeMounts:
-            - name: code-volume
-              mountPath: /opt/dagster/code
       containers:
         - name: dagster
           image: dagster/dagster-celery-k8s:1.12.14
@@ -261,8 +239,10 @@ spec:
           env:
             - name: DAGSTER_HOME
               value: "/opt/dagster/dagster_home"
-            - name: PYTHONPATH
-              value: "/opt/dagster/dagster_home:/opt/dagster/code/repo"
+            - name: DAGSTER_GRPC_HOST
+              value: "dagster-user-code-svc"
+            - name: DAGSTER_DAEMON_GRPC_HOST
+              value: "dagster-user-code-svc"
           resources:
             requests:
               cpu: "500m"
@@ -274,34 +254,10 @@ spec:
             - name: dagster-config
               mountPath: /opt/dagster/dagster_home/dagster.yaml
               subPath: dagster.yaml
-            - name: dagster-config
-              mountPath: /opt/dagster/dagster_home/workspace.yaml
-              subPath: workspace.yaml
-            - name: code-volume
-              mountPath: /opt/dagster/code
-              readOnly: true
-        - name: git-sync
-          image: registry.k8s.io/git-sync/git-sync:v4.2.3
-          env:
-            - name: GIT_SYNC_REPO
-              value: "https://github.com/your-repo/dagster-code.git" # REPLACE WITH YOUR REPO
-            - name: GIT_SYNC_BRANCH
-              value: "main"
-            - name: GIT_SYNC_ROOT
-              value: "/opt/dagster/code"
-            - name: GIT_SYNC_DEST
-              value: "repo"
-            - name: GIT_SYNC_WAIT
-              value: "60"
-          volumeMounts:
-            - name: code-volume
-              mountPath: /opt/dagster/code
       volumes:
         - name: dagster-config
           configMap:
             name: dagster-config
-        - name: code-volume
-          emptyDir: {}
 
 ---
 # 7. Dagster Service
@@ -317,3 +273,106 @@ spec:
       targetPort: 3000
   selector:
     app: dagster
+
+---
+# 8. Dagster User Code Server (gRPC)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dagster-user-code
+  namespace: theplayground-npd
+  labels:
+    app: dagster-user-code
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dagster-user-code
+  template:
+    metadata:
+      labels:
+        app: dagster-user-code
+    spec:
+      initContainers:
+        - name: git-sync-init
+          image: registry.k8s.io/git-sync/git-sync:v4.2.3
+          env:
+            - name: GITSYNC_REPO
+              value: "https://github.com/Kainoa-h/mock-dagster-workflows.git"
+            - name: GITSYNC_BRANCH
+              value: "main"
+            - name: GITSYNC_ROOT
+              value: "/opt/dagster/code"
+            - name: GITSYNC_DEST
+              value: "workflow"
+            - name: GITSYNC_LINK
+              value: "/opt/dagster/code/workflow"
+            - name: GITSYNC_ONE_TIME
+              value: "true"
+          volumeMounts:
+            - name: code-volume
+              mountPath: /opt/dagster/code
+      containers:
+        - name: dagster-user-code
+          image: dagster/dagster-celery-k8s:1.12.14
+          imagePullPolicy: IfNotPresent
+          command: ["dagster", "api", "grpc"]
+          args:
+            - "-h"
+            - "0.0.0.0"
+            - "-p"
+            - "4000"
+            - "-m"
+            - "workflow"
+            - "-d"
+            - "/opt/dagster/code"
+          ports:
+            - containerPort: 4000
+              name: grpc
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: code-volume
+              mountPath: /opt/dagster/code
+              readOnly: true
+        - name: git-sync
+          image: registry.k8s.io/git-sync/git-sync:v4.2.3
+          env:
+            - name: GITSYNC_REPO
+              value: "https://github.com/Kainoa-h/mock-dagster-workflows.git"
+            - name: GITSYNC_BRANCH
+              value: "main"
+            - name: GITSYNC_ROOT
+              value: "/opt/dagster/code"
+            - name: GITSYNC_DEST
+              value: "workflow"
+            - name: GITSYNC_LINK
+              value: "/opt/dagster/code/workflow"
+            - name: GITSYNC_WAIT
+              value: "60"
+          volumeMounts:
+            - name: code-volume
+              mountPath: /opt/dagster/code
+      volumes:
+        - name: code-volume
+          emptyDir: {}
+
+---
+# 9. Dagster User Code Server Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: dagster-user-code-svc
+  namespace: theplayground-npd
+spec:
+  clusterIP: None
+  ports:
+    - port: 4000
+      targetPort: 4000
+  selector:
+    app: dagster-user-code
